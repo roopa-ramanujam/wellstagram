@@ -50,7 +50,7 @@ const CALM_VIDEOS = [
 const CALIBRATION_DURATION_MS = 20000; // 20 seconds
 const HR_DEBOUNCE_MS = 3000;
 const INJECTION_INTERVAL_MS = 5000;
-const ELEVATED_THRESHOLD_PERCENTILE = 0.60; // Top 40% of range
+const ELEVATED_THRESHOLD_PERCENTILE = 0.50; // Top 40% of range
 const WS_HOST = "192.168.1.8";
 
 /* ------------------------------------------------------
@@ -137,6 +137,7 @@ export default function Feed() {
   const [calibrationProgress, setCalibrationProgress] = useState(0);
   const [hrThresholds, setHrThresholds] = useState(null);
   const [feed, setFeed] = useState([]);
+  const [sensitivityAdjustment, setSensitivityAdjustment] = useState(0); // ADD THIS LINE
 
   const observer = useRef(null);
   const biodataRef = useRef({});
@@ -146,7 +147,7 @@ export default function Feed() {
   const hrSamplesRef = useRef([]);
   const calibrationStartRef = useRef(null);
   const hrThresholdsRef = useRef(null);
-  const isInCalmModeRef = useRef(false); // NEW: Track if we're already injecting calm videos
+  const isInCalmModeRef = useRef(false);
 
   /* ------------------------------------------------------
      INITIAL FEED SETUP
@@ -194,15 +195,12 @@ export default function Feed() {
   useEffect(() => {
     if (!isCalibrating || hr == null) return;
 
-    // Add HR sample
     hrSamplesRef.current.push(hr);
 
-    // Update progress
     const elapsed = Date.now() - calibrationStartRef.current;
     const progress = Math.min((elapsed / CALIBRATION_DURATION_MS) * 100, 100);
     setCalibrationProgress(progress);
 
-    // Check if calibration is complete
     if (elapsed >= CALIBRATION_DURATION_MS) {
       const thresholds = calculateElevatedThreshold(hrSamplesRef.current);
       setHrThresholds(thresholds);
@@ -212,14 +210,38 @@ export default function Feed() {
   }, [hr, isCalibrating]);
 
   /* ------------------------------------------------------
+     AUTO-ADJUST SENSITIVITY IF NO ELEVATION (OPTION 3)
+  ------------------------------------------------------ */
+  useEffect(() => {
+    if (!hrThresholds || isCalibrating) return;
+    
+    // If no elevation detected for 2 minutes, lower threshold by 5 bpm
+    const timeout = setTimeout(() => {
+      if (!isInCalmModeRef.current) {
+        console.log("⚠️ No elevation detected for 2 minutes, lowering threshold by 5 bpm");
+        setSensitivityAdjustment(prev => prev - 10);
+      }
+    }, 120000); // 2 minutes
+    
+    return () => clearTimeout(timeout);
+  }, [hrThresholds, isCalibrating]);
+
+  /* ------------------------------------------------------
      INJECT CALM VIDEOS (DEBOUNCED)
   ------------------------------------------------------ */
-  const injectCalmVideo = (shouldScroll = false) => {
+  const injectCalmVideo = async (shouldScroll = false) => {
     console.log(`🎬 Injecting calm video ${shouldScroll ? 'WITH SCROLL' : 'WITHOUT SCROLL'}`);
     
-    fetch(`http://${WS_HOST}:8090/calm-inject`, {
-      method: 'POST',
-    }).catch(err => console.error('Failed to signal calm injection:', err));
+    try {
+      await fetch(`http://${WS_HOST}:8090/calm-inject`, {
+        method: 'POST',
+      });
+      console.log('✅ Server notified, Arduino should buzz now');
+    } catch (err) {
+      console.error('Failed to signal calm injection:', err);
+    }
+    
+    await new Promise(resolve => setTimeout(resolve, 100));
     
     setFeed((prev) => {
       const calmSrc = getNextCalmVideo();
@@ -234,12 +256,12 @@ export default function Feed() {
       updated.splice(insertAt, 0, newCalmVideo);
       console.log(`📥 Inserted at index ${insertAt}${shouldScroll ? ', scrolling immediately' : ''}`);
       
-      // Only scroll if this is the transition from normal to calm mode
       if (shouldScroll) {
         requestAnimationFrame(() => {
           const targetElement = document.querySelector(`[data-video-id="${newCalmVideo.id}"]`);
           if (targetElement) {
             targetElement.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            console.log('📜 Scrolling to calm video');
           }
         });
       }
@@ -248,10 +270,20 @@ export default function Feed() {
     });
   };
 
+  /* ------------------------------------------------------
+     HEART RATE MONITORING WITH ADJUSTED THRESHOLD
+  ------------------------------------------------------ */
   useEffect(() => {
     if (hr == null || !hrThresholds) return;
 
-    const isHrElevated = hr >= hrThresholds.min;
+    // MODIFY THIS LINE to use adjusted threshold
+    const adjustedThreshold = hrThresholds.min + sensitivityAdjustment;
+    const isHrElevated = hr >= adjustedThreshold;
+
+    // Log when using adjusted threshold
+    if (sensitivityAdjustment !== 0) {
+      console.log(`📊 Using adjusted threshold: ${adjustedThreshold.toFixed(1)} bpm (${sensitivityAdjustment > 0 ? '+' : ''}${sensitivityAdjustment})`);
+    }
 
     if (isHrElevated) {
       if (hrElevatedTimeRef.current === null) {
@@ -263,12 +295,10 @@ export default function Feed() {
         if (elevatedDuration >= HR_DEBOUNCE_MS && !injectionIntervalRef.current) {
           console.log(`✅ HR elevated for 3+ seconds - starting injection`);
           
-          // First injection - scroll to it
           const isFirstInjection = !isInCalmModeRef.current;
           injectCalmVideo(isFirstInjection);
           isInCalmModeRef.current = true;
           
-          // Subsequent injections - no scroll
           injectionIntervalRef.current = setInterval(() => {
             injectCalmVideo(false);
           }, INJECTION_INTERVAL_MS);
@@ -278,21 +308,20 @@ export default function Feed() {
       if (hrElevatedTimeRef.current !== null || injectionIntervalRef.current !== null) {
         console.log(`❌ HR out of range (${hr} bpm) - stopping injection`);
         
-        // Signal server that injection has stopped
         fetch(`http://${WS_HOST}:8090/calm-stop`, {
           method: 'POST',
         }).catch(err => console.error('Failed to signal calm stop:', err));
       }
       
       hrElevatedTimeRef.current = null;
-      isInCalmModeRef.current = false; // Reset calm mode flag
+      isInCalmModeRef.current = false;
       
       if (injectionIntervalRef.current) {
         clearInterval(injectionIntervalRef.current);
         injectionIntervalRef.current = null;
       }
     }
-  }, [hr, hrThresholds]);
+  }, [hr, hrThresholds, sensitivityAdjustment]); // ADD sensitivityAdjustment to dependency array
 
   useEffect(() => {
     return () => {
